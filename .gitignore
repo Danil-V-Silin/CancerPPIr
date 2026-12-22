@@ -27,3 +27,9 @@ string_cache/
 # Patient-specific detailed baseline sheet exports
 tests/reference/*/analytical_report__*.csv
 tests/reference/*/technical_report__*.csv
+
+# Optional local path-metrics build (R CMD SHLIB)
+/src/cancerppir_paths.o
+/src/cancerppir_paths.so
+/src/cancerppir_paths.dll
+/src/cancerppir_paths.dylib
