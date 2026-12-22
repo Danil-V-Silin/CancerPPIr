@@ -145,6 +145,39 @@ result <- run_cancerppir(
 evidence, priorities, reports, provenance, file inventory, mapping, and
 compatibility sections.
 
+## Optional fused path metrics
+
+The default implementation uses igraph and sna and needs no native build.
+To try the experimental C++ backend, use a trusted checkout, a C++ toolchain
+configured for R (Rtools on Windows) and run from the repository root:
+
+```sh
+R CMD SHLIB src/cancerppir_paths.cpp
+Rscript tests/check_fused_paths.R --benchmark
+```
+
+Rebuild after changing R or the native source. Set the environment variable
+`CANCERPPIR_PATH_BACKEND=fused` for the analysis process (in R, use
+`Sys.setenv(CANCERPPIR_PATH_BACKEND = "fused")`). Unset it to restore the
+default. Building alone never enables the backend. No CLI arguments, R
+packages, scores, output schemas or caches are added or changed.
+
+For simple, unweighted, undirected graphs with at least three vertices and
+one edge, the kernel shares one breadth-first traversal per source across
+betweenness, closeness, harmonic closeness, stress, and the largest component's
+mean distance, diameter and radius. It uses linear graph storage rather than
+a dense adjacency matrix. R also checks betweenness exactly against igraph
+to protect ranking ties. Unsupported graphs, unavailable libraries, native
+errors, unsafe count magnitudes or a failed comparison produce a message and
+rerun the reference implementation, including its usual memory requirements.
+
+The synthetic check builds a temporary library. Omit `--benchmark` for
+correctness checks only. Timing reports median elapsed seconds over five
+calls per backend on a seeded 800-vertex, 3,200-edge graph, including the
+betweenness guard but excluding compilation and the rest of the workflow.
+Speedups depend on the graph and system. This check does not replace release
+qualification; leave the backend unset for qualified runs.
+
 ## Output files
 
 Every successful run writes six principal files:

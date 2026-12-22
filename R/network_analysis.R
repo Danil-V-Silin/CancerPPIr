@@ -174,6 +174,127 @@ calculate_candidate_score <- function(
   rowMeans(evidence_domains)
 }
 
+# The reference implementation is also the fallback for any native failure.
+cancerppir_reference_paths <- function(ppi, ppi_lcc) {
+  node_ids <- igraph::V(ppi)$name
+  betweenness_all <- igraph::betweenness(ppi, directed = FALSE, normalized = TRUE)
+  closeness_all <- suppressWarnings(igraph::closeness(ppi, mode = "all", normalized = TRUE))
+  closeness_all[is.nan(closeness_all)] <- NA_real_
+
+  harmonic_all <- if ("harmonic_centrality" %in% getNamespaceExports("igraph")) {
+    igraph::harmonic_centrality(ppi, mode = "all", normalized = TRUE)
+  } else {
+    rep(NA_real_, igraph::gorder(ppi))
+  }
+
+  stress_all <- tryCatch(
+    {
+      adj <- as.matrix(igraph::as_adjacency_matrix(ppi, sparse = FALSE, attr = NULL))
+      rownames(adj) <- node_ids
+      colnames(adj) <- node_ids
+      sna::stresscent(
+        adj,
+        gmode = "graph",
+        diag = FALSE,
+        cmode = "undirected",
+        rescale = FALSE
+      )
+    },
+    error = function(e) {
+      msg("Stress centrality was not calculated: ", conditionMessage(e))
+      rep(NA_real_, igraph::gorder(ppi))
+    }
+  )
+
+  average_path_lcc <- if (igraph::gorder(ppi_lcc) > 1) {
+    igraph::mean_distance(ppi_lcc, directed = FALSE, unconnected = FALSE)
+  } else {
+    NA_real_
+  }
+
+  diameter_lcc <- if (igraph::gorder(ppi_lcc) > 1) {
+    igraph::diameter(ppi_lcc, directed = FALSE, unconnected = FALSE)
+  } else {
+    0
+  }
+
+  radius_lcc <- if (igraph::gorder(ppi_lcc) > 1) {
+    igraph::radius(ppi_lcc, mode = "all")
+  } else {
+    0
+  }
+
+  list(
+    betweenness = betweenness_all,
+    closeness = closeness_all,
+    harmonic_closeness = harmonic_all,
+    stress_centrality = stress_all,
+    average_path_lcc = average_path_lcc,
+    diameter_lcc = diameter_lcc,
+    radius_lcc = radius_lcc
+  )
+}
+
+cancerppir_fused_paths <- function(ppi, in_lcc) {
+  n <- igraph::gorder(ppi)
+  m <- igraph::gsize(ppi)
+  if (
+    n < 3L || n > 1e7 || m < 1L || m > 1e8 ||
+      igraph::is_directed(ppi) || !igraph::is_simple(ppi) || igraph::is_weighted(ppi) ||
+      !is.logical(in_lcc) || length(in_lcc) != n || anyNA(in_lcc) ||
+      !"harmonic_centrality" %in% getNamespaceExports("igraph")
+  ) {
+    stop("Unsupported graph for fused path metrics.", call. = FALSE)
+  }
+
+  # Only use the explicitly built library belonging to the loaded project.
+  path <- file.path(
+    getOption("cancerppir.project_root"), "src",
+    paste0("cancerppir_paths", .Platform$dynlib.ext)
+  )
+  if (!file.exists(path)) {
+    stop("Build the optional library with R CMD SHLIB src/cancerppir_paths.cpp.", call. = FALSE)
+  }
+  dll <- dyn.load(path)
+  on.exit(dyn.unload(path), add = TRUE)
+  symbol <- getDLLRegisteredRoutines(dll)$.Call[["fused_paths"]]
+  edges <- igraph::as_edgelist(ppi, names = FALSE)
+  result <- .Call(symbol, as.integer(edges), in_lcc)
+  if (is.null(result)) {
+    stop("Fused path calculation failed or exceeded exact count limits.", call. = FALSE)
+  }
+
+  # Even a one-bit difference can break a tie in downstream rankings.
+  reference <- igraph::betweenness(ppi, directed = FALSE, normalized = TRUE)
+  if (!identical(result[[1L]], as.numeric(reference))) {
+    stop("Fused betweenness differs from igraph.", call. = FALSE)
+  }
+
+  list(
+    betweenness = result[[1L]],
+    closeness = result[[2L]],
+    harmonic_closeness = result[[3L]],
+    stress_centrality = result[[4L]],
+    average_path_lcc = result[[5L]][1L],
+    diameter_lcc = result[[5L]][2L],
+    radius_lcc = result[[5L]][3L]
+  )
+}
+
+cancerppir_path_metrics <- function(ppi, ppi_lcc, in_lcc) {
+  if (identical(Sys.getenv("CANCERPPIR_PATH_BACKEND"), "fused")) {
+    result <- tryCatch(
+      cancerppir_fused_paths(ppi, in_lcc),
+      error = function(e) {
+        msg("Using reference path metrics: ", conditionMessage(e))
+        NULL
+      }
+    )
+    if (!is.null(result)) return(result)
+  }
+  cancerppir_reference_paths(ppi, ppi_lcc)
+}
+
 run_network_analysis <- function(
   string_db,
   mapped_final,
@@ -224,58 +345,13 @@ run_network_analysis <- function(
   louvain <- run_louvain_deterministic(ppi, weights = NA)
 
   degree_all <- igraph::degree(ppi, mode = "all", loops = FALSE)
-  betweenness_all <- igraph::betweenness(ppi, directed = FALSE, normalized = TRUE)
-  closeness_all <- suppressWarnings(igraph::closeness(ppi, mode = "all", normalized = TRUE))
-  closeness_all[is.nan(closeness_all)] <- NA_real_
-
-  harmonic_all <- if ("harmonic_centrality" %in% getNamespaceExports("igraph")) {
-    igraph::harmonic_centrality(ppi, mode = "all", normalized = TRUE)
-  } else {
-    rep(NA_real_, igraph::gorder(ppi))
-  }
+  paths <- cancerppir_path_metrics(ppi, ppi_lcc, comp$membership == largest_component)
 
   local_clustering_all <- igraph::transitivity(ppi, type = "local", isolates = "zero")
   local_clustering_all[is.nan(local_clustering_all)] <- NA_real_
 
-  stress_all <- tryCatch(
-    {
-      adj <- as.matrix(igraph::as_adjacency_matrix(ppi, sparse = FALSE, attr = NULL))
-      rownames(adj) <- node_ids
-      colnames(adj) <- node_ids
-      sna::stresscent(
-        adj,
-        gmode = "graph",
-        diag = FALSE,
-        cmode = "undirected",
-        rescale = FALSE
-      )
-    },
-    error = function(e) {
-      msg("Stress centrality was not calculated: ", conditionMessage(e))
-      rep(NA_real_, igraph::gorder(ppi))
-    }
-  )
-
   global_clustering <- igraph::transitivity(ppi, type = "global")
   if (is.nan(global_clustering)) global_clustering <- NA_real_
-
-  average_path_lcc <- if (igraph::gorder(ppi_lcc) > 1) {
-    igraph::mean_distance(ppi_lcc, directed = FALSE, unconnected = FALSE)
-  } else {
-    NA_real_
-  }
-
-  diameter_lcc <- if (igraph::gorder(ppi_lcc) > 1) {
-    igraph::diameter(ppi_lcc, directed = FALSE, unconnected = FALSE)
-  } else {
-    0
-  }
-
-  radius_lcc <- if (igraph::gorder(ppi_lcc) > 1) {
-    igraph::radius(ppi_lcc, mode = "all")
-  } else {
-    0
-  }
 
   node_metrics <- tibble(
     STRING_id = node_ids,
@@ -285,10 +361,10 @@ run_network_analysis <- function(
     abs_logFC = abs(logFC),
     neg_log10_pvalue = -log10(pmax(pvalue, .Machine$double.xmin)),
     degree = as.numeric(degree_all),
-    betweenness = as.numeric(betweenness_all),
-    closeness = as.numeric(closeness_all),
-    harmonic_closeness = as.numeric(harmonic_all),
-    stress_centrality = as.numeric(stress_all),
+    betweenness = as.numeric(paths$betweenness),
+    closeness = as.numeric(paths$closeness),
+    harmonic_closeness = as.numeric(paths$harmonic_closeness),
+    stress_centrality = as.numeric(paths$stress_centrality),
     local_clustering = as.numeric(local_clustering_all),
     component = as.integer(comp$membership),
     in_largest_component = node_ids %in% lcc_nodes,
@@ -400,9 +476,9 @@ run_network_analysis <- function(
       igraph::edge_density(ppi, loops = FALSE),
       mean(degree_all),
       global_clustering,
-      average_path_lcc,
-      diameter_lcc,
-      radius_lcc,
+      paths$average_path_lcc,
+      paths$diameter_lcc,
+      paths$radius_lcc,
       length(unique(membership(louvain))),
       igraph::modularity(louvain),
       score_threshold
